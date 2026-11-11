@@ -66,6 +66,25 @@
 #endif
 #endif
 
+// ---------------------------------------------------------------------------
+// [esp32cam_fomo] EI_PERSISTENT_INTERPRETER: interpreter i arena tworzone RAZ.
+// Oryginalnie SDK przy kazdej klatce alokuje i zeruje arene, buduje interpreter,
+// robi AllocateTensors() i na koniec wszystko usuwa (~14 ms na ESP32-S3).
+// Arene dostarcza aplikacja przez ei_user_arena() (np. w RAM wewnetrznym).
+// Bez zdefiniowanego EI_PERSISTENT_INTERPRETER plik dziala jak oryginal.
+// ---------------------------------------------------------------------------
+#ifdef EI_PERSISTENT_INTERPRETER
+// Zwraca arene o rozmiarze >= *size (moze zwiekszyc *size). nullptr = brak pamieci.
+extern void *ei_user_arena(size_t *size);
+static tflite::MicroInterpreter *ei_persistent_interpreter = nullptr;
+#ifdef EI_CLASSIFIER_ENABLE_PROFILER
+static void *ei_persistent_profiler = nullptr;
+#endif
+#define EI_DELETE_INTERPRETER(p) do { } while (0)
+#else
+#define EI_DELETE_INTERPRETER(p) delete (p)
+#endif
+
 #define STRINGIZE(x) #x
 #define STRINGIZE_VALUE_OF(x) STRINGIZE(x)
 
@@ -111,8 +130,34 @@ static EI_IMPULSE_ERROR inference_tflite_setup(
     *ctx_start_us = ei_read_timer_us();
 
     ei_config_tflite_graph_t *graph_config = (ei_config_tflite_graph_t*)block_config->graph_config;
+    size_t arena_size = graph_config->arena_size;
 
-#ifdef EI_CLASSIFIER_ALLOCATION_STATIC
+#ifdef EI_PERSISTENT_INTERPRETER
+    if (ei_persistent_interpreter != nullptr) {
+        // arena nalezy do aplikacji - nic nie zwalniamy
+        p_tensor_arena = ei_unique_ptr_t(nullptr, [](void*){});
+        *micro_interpreter = ei_persistent_interpreter;
+        *input = ei_persistent_interpreter->input(0);
+        for (uint8_t i = 0; i < block_config->output_tensors_size; i++) {
+            outputs[i] = ei_persistent_interpreter->output(block_config->output_tensors_indices[i]);
+        }
+#ifdef EI_CLASSIFIER_ENABLE_PROFILER
+        *micro_profiler = ei_persistent_profiler;
+#else
+        micro_profiler = nullptr;
+#endif
+        return EI_IMPULSE_OK;
+    }
+#endif
+
+#if defined(EI_PERSISTENT_INTERPRETER)
+    uint8_t *tensor_arena = (uint8_t*)ei_user_arena(&arena_size);
+    if (tensor_arena == NULL) {
+        ei_printf("Failed to get persistent TFLite arena (%u bytes)\n", (unsigned)arena_size);
+        return EI_IMPULSE_TFLITE_ARENA_ALLOC_FAILED;
+    }
+    p_tensor_arena = ei_unique_ptr_t(nullptr, [](void*){});
+#elif defined(EI_CLASSIFIER_ALLOCATION_STATIC)
     // Assign a no-op lambda to the "free" function in case of static arena
 #if defined (EI_TENSOR_ARENA_LOCATION)
     static uint8_t tensor_arena[EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE] ALIGN(16) DEFINE_SECTION(STRINGIZE_VALUE_OF(EI_TENSOR_ARENA_LOCATION));
@@ -171,12 +216,12 @@ static EI_IMPULSE_ERROR inference_tflite_setup(
     tflite::MicroProfiler *profiler = new tflite::MicroProfiler;
 
     tflite::MicroInterpreter *interpreter = new tflite::MicroInterpreter(
-        model, resolver, tensor_arena, graph_config->arena_size, nullptr, profiler);
+        model, resolver, tensor_arena, arena_size, nullptr, profiler);
 
     *micro_profiler = (void*)profiler;
 #else
     tflite::MicroInterpreter *interpreter = new tflite::MicroInterpreter(
-        model, resolver, tensor_arena, graph_config->arena_size, nullptr, nullptr);
+        model, resolver, tensor_arena, arena_size, nullptr, nullptr);
 
     micro_profiler = nullptr;
 #endif
@@ -189,6 +234,15 @@ static EI_IMPULSE_ERROR inference_tflite_setup(
         ei_printf("AllocateTensors() failed");
         return EI_IMPULSE_TFLITE_ERROR;
     }
+
+#ifdef EI_PERSISTENT_INTERPRETER
+    ei_persistent_interpreter = interpreter;
+#ifdef EI_CLASSIFIER_ENABLE_PROFILER
+    ei_persistent_profiler = *micro_profiler;
+#endif
+    ei_printf("[persistent] arena: uzyte %u z %u B\n",
+              (unsigned)interpreter->arena_used_bytes(), (unsigned)arena_size);
+#endif
 
     // Obtain pointers to the model's input and output tensors.
     *input = interpreter->input(0);
@@ -225,6 +279,9 @@ static EI_IMPULSE_ERROR inference_tflite_run(
     TfLiteStatus invoke_status = interpreter->Invoke();
     if (invoke_status != kTfLiteOk) {
         delete interpreter;
+#ifdef EI_PERSISTENT_INTERPRETER
+        ei_persistent_interpreter = nullptr;   // nastepne wywolanie zbuduje go od nowa
+#endif
         ei_printf("Invoke failed (%d)\n", invoke_status);
         return EI_IMPULSE_TFLITE_ERROR;
     }
@@ -312,7 +369,7 @@ EI_IMPULSE_ERROR run_nn_inference_from_dsp(
         return output_res;
     }
 
-    delete interpreter;
+    EI_DELETE_INTERPRETER(interpreter);
     ei_free(outputs);
 
     return EI_IMPULSE_OK;
@@ -427,7 +484,7 @@ EI_IMPULSE_ERROR run_nn_inference(
         result->_raw_outputs[learn_block_index + output_ix].blockId = block_config->block_id + output_ix;
     }
 
-    delete interpreter;
+    EI_DELETE_INTERPRETER(interpreter);
     ei_free(outputs);
 
     if (run_res != EI_IMPULSE_OK) {
@@ -565,7 +622,7 @@ EI_IMPULSE_ERROR run_nn_inference_image_quantized(
         result->_raw_outputs[learn_block_index + output_ix].blockId = block_config->block_id + output_ix;
     }
 
-    delete interpreter;
+    EI_DELETE_INTERPRETER(interpreter);
     ei_free(outputs);
 
     if (run_res != EI_IMPULSE_OK) {
