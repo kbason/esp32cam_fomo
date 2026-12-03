@@ -14,11 +14,14 @@
 #include "nvs_flash.h"
 #include "esp_http_server.h"
 #include "wifi_preview.h"
+#include "board_id.h"       // MAC -> statyczne IP + hostname (tablica BOARDS[] w board_id.c)
 
 #include "wifi_secrets.h"   // WIFI_SSID, WIFI_PASS (plik w .gitignore)
 
 static const char *TAG = "wifi_prev";
 static EventGroupHandle_t s_wifi_events;
+static esp_netif_t *s_sta_netif = nullptr;
+static httpd_handle_t s_srv = nullptr;     // udostepniany dla OTA (wifi_preview_server)
 #define GOT_IP_BIT BIT0
 
 static SemaphoreHandle_t s_mutex;
@@ -88,13 +91,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        // znana plytka: DHCP off + statyczne IP (samo wysle IP_EVENT_STA_GOT_IP);
+        // nieznana: nic nie robi, IP przyjdzie z DHCP
+        board_apply_static_ip(s_sta_netif);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
         ESP_LOGW(TAG, "rozlaczono, powod=%d (201=nie znaleziono SSID, 202/15/204=zle haslo/handshake), ponawiam", d->reason);
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "==> otworz w przegladarce: http://" IPSTR "/", IP2STR(&e->ip_info.ip));
+        ESP_LOGI(TAG, "==> %s (%s): otworz w przegladarce: http://" IPSTR "/",
+                 board_get()->name, board_get()->ip ? "statyczne IP" : "DHCP", IP2STR(&e->ip_info.ip));
         xEventGroupSetBits(s_wifi_events, GOT_IP_BIT);
     }
 }
@@ -119,7 +127,8 @@ void wifi_preview_start(int width, int height)
     }
     esp_netif_init();
     esp_event_loop_create_default();
-    esp_netif_create_default_wifi_sta();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    board_netif_setup(s_sta_netif);   // hostname camN (przed esp_wifi_start)
 
     wifi_init_config_t icfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_wifi_init(&icfg);
@@ -138,18 +147,26 @@ void wifi_preview_start(int width, int height)
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.core_id = 0;   // inferencja jest na core 1
-    hcfg.stack_size = 4096;          // domyslnie 4096, ale jawnie, zeby nie rosnac
+    hcfg.stack_size = 6144;          // bylo 4096; handler OTA (esp_ota_write/end) potrzebuje wiecej
     hcfg.max_open_sockets = 3;       // domyslnie 7; kazde gniazdo = pamiec wewnetrzna
     hcfg.lru_purge_enable = true;    // zamykaj najstarsze polaczenie zamiast odrzucac nowe
-    httpd_handle_t srv = nullptr;
-    if (httpd_start(&srv, &hcfg) == ESP_OK) {
+    if (httpd_start(&s_srv, &hcfg) == ESP_OK) {
         httpd_uri_t u1 = {}; u1.uri = "/";      u1.method = HTTP_GET; u1.handler = index_handler;
         httpd_uri_t u2 = {}; u2.uri = "/frame"; u2.method = HTTP_GET; u2.handler = frame_handler;
         httpd_uri_t u3 = {}; u3.uri = "/det";   u3.method = HTTP_GET; u3.handler = det_handler;
-        httpd_register_uri_handler(srv, &u1);
-        httpd_register_uri_handler(srv, &u2);
-        httpd_register_uri_handler(srv, &u3);
+        httpd_register_uri_handler(s_srv, &u1);
+        httpd_register_uri_handler(s_srv, &u2);
+        httpd_register_uri_handler(s_srv, &u3);
+    } else {
+        s_srv = nullptr;
+        ESP_LOGE(TAG, "httpd_start nie powiodl sie - brak podgladu");
     }
+}
+
+// Serwer HTTP podgladu (port 80), np. do dopiecia OTA; nullptr, jesli nie wystartowal.
+httpd_handle_t wifi_preview_server(void)
+{
+    return s_srv;
 }
 
 void wifi_preview_update(const uint8_t *gray, const preview_box_t *boxes, int n_boxes)
